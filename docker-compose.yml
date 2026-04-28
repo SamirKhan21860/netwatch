@@ -1,0 +1,81 @@
+version: '3.9'
+
+services:
+
+  # ---- PostgreSQL database ------------------------------------------------------
+  db:
+    image: postgres:16-alpine
+    # 'alpine' variant = tiny image, based on Alpine Linux (-5MB vs -200MB)
+    volumes:
+      # Named volume: data persists even if container is deleted
+      # Without this, all data is lost when the container restarts
+      - postgres_data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: netwatch
+      POSTGRES_USER: netwatch_user
+      POSTGRES_PASSWORD: netwatch_secret
+    # Health check: docker-compose waits for postgres to be ready
+    # before starting Django (which needs the database)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U netwatch_user -d netwatch"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+    # ---- Redis -------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+  # ----- Django (Daphne ASGI) --------------------------------------------------
+  web:
+    build: .
+    # Build from the Dockerfile in the current directory
+    command: ["sh", "-c", "python manage.py migrate && daphne -b 0.0.0.0 -p 8000 netwatch.asgi:application"]
+    # migrate runs first every time the container starts
+    # This is safe - migrate skips already-applied migrations
+    volumes:
+      # Mount your code into container 
+      # Changes you make locally appear inside the contianer immediately
+      - .:/app
+    ports:
+      # Map container port 8000 to your machine's port 8000
+      # Format: "host:container"
+      - "8000:8000"
+    environment:
+      - DEBUG=True
+      - DATABASE_URL=postgres://netwatch_user:netwatch_secret@db:5432/netwatch
+      - REDIS_URL=redis://redis:6379
+      - DJANGO_SETTINGS_MODULE=netwatch.settings
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # depends_on which health checks means Django only starts
+    # after Postgres and Redis are fully ready - not just started
+
+  # ---- Celery worker -----------------------------------------------------
+  celery:
+    build: .
+    # Same image as web -  different command
+    command: celery -A netwatch worker --loglevel=info
+    volumes:
+      - .:/app
+    environment:
+      - DATABSE_URL=postgres://netwatch_user:netwatch_secret@db:5432/netwatch
+      - REDIS_URL=redis://redis:6379
+      - DJANGO_SETTINGS_MODULE=netwatch.settings
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+# Named volumes - managed by Docker, persist across container restarts
+volumes:
+  postgres_data:
+
